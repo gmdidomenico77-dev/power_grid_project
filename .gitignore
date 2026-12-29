@@ -22,6 +22,7 @@ vivado/*.gen/
 vivado/*.ip_user_files/
 vivado/*.runs/
 vivado/*.sim/
+vivado/build/
 .Xil/
 *.jou
 *.str
