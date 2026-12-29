@@ -5,21 +5,26 @@ natural faults on a power transmission system, implemented in FPGA fabric so tha
 each protective relay can classify its own measurements locally. Four relay-local
 classifiers are combined with a one-bit consensus rule, which recovers most of the
 accuracy of a centralized model while sending four bits across the network instead
-of thirty-six measurements.
+of thirty-six measurements. The design runs on a Pynq-Z2 board and matches its
+integer reference on every one of the 15,494 held-out snapshots.
 
 | | |
 | --- | --- |
 | **Architecture** | 4 relay-local classifiers, 1 bit each, combined by an OR gate |
 | **Detection** | 0.5214 macro F1 held out, 68.1% of a centralized model's gain over baseline |
 | **Bandwidth** | 4 bits per snapshot instead of 32 feature values and 4 flags |
-| **Latency** | 460 ns, deterministic, against an 8.33 ms PMU sample period |
-| **Fabric** | 1.7% LUT, 16.4% DSP, no BRAM on a Zynq-7020 |
-| **Verification** | 100/100 C simulation, 100/100 C/RTL co-simulation |
-| **Status** | synthesized and verified in simulation; board deployment in progress |
+| **Latency** | 44 cycles (440 ns) measured in the fabric, against an 8.33 ms PMU sample period |
+| **End to end** | 1.15 ms median round trip through Python and DMA, 2.13 ms worst case |
+| **Fabric** | classifier 1.7% LUT, 16.4% DSP, no BRAM; full system 8.7% LUT on a Zynq-7020 |
+| **Verification** | 15,494 / 15,494 held-out snapshots bit-exact on the board |
+| **Status** | running on a Pynq-Z2, bitstream built from a committed Tcl script |
 
-Every figure above is reproducible from this repository. The 460 ns is the classifier
-itself from synthesis, not an end-to-end system measurement; see
-[Synthesis results](#synthesis-results).
+Every figure above is reproducible from this repository. The hardware figures come
+from one run of `python/board_replay.py` on the board, saved with its printed output
+in `notebooks/hardware_replay.ipynb`. The 440 ns is the classifier itself, counted in
+hardware, while the 1.15 ms is the whole round trip through Python, the driver, and
+the DMA. They measure different things, so I report them separately; see
+[Running on the board](#running-on-the-board).
 
 This extends a prior research project on the same dataset. That work asked what the
 smallest set of PMU features is that a single relay could compute online at 120 Hz,
@@ -131,7 +136,7 @@ four bits.
 
 Each LR core is a 9-input fixed-point dot product, a bias add, and a sign test,
 producing one bit. The consensus layer is a single OR gate. Four cores and the gate
-target one Zynq-7020 (Pynq-Z2).
+run on one Zynq-7020 (Pynq-Z2).
 
 In a deployed system the four classifiers would sit on four physically separate
 relays, each with its own fabric, and only the four bits would travel between them.
@@ -139,16 +144,13 @@ This implementation places all four cores plus the gate on a single chip, which 
 what makes the resource figures meaningful: four complete relay classifiers occupy
 1.7% of one Zynq-7020.
 
-The hardware and software boundary is drawn deliberately:
-
-- Host (ARM processing system, Python): read features, cap `PA:Z` at the training
-  quantile, derive the `PA:Z__open` flag, standardize to z-scores, quantize, and pack
-  the DMA buffer.
-- Fabric: four dot products, four sign tests, one OR gate.
-
-Standardization and signal conditioning are fixed affine operations that in a real
-relay would live in the analog front end, not in the classifier. Keeping them on the
-host means the fabric implements the classifier and nothing else.
+The hardware and software boundary is drawn deliberately. The host, meaning the ARM
+processing system running Python, reads the features, caps `PA:Z` at the training
+quantile, derives the `PA:Z__open` flag, standardizes to z-scores, quantizes, and
+packs the DMA buffer. The fabric does four dot products, four sign tests, and one OR
+gate. Standardization and signal conditioning are fixed affine operations that in a
+real relay would live in the analog front end, not in the classifier. Keeping them on
+the host means the fabric implements the classifier and nothing else.
 
 ### Synthesis results
 
@@ -187,24 +189,85 @@ gate occupy a small corner of a $200 board.
 | C simulation | 100 / 100 snapshots matched |
 | C/RTL co-simulation | PASS, 100 / 100 |
 | Maximum stream depth observed | 36 |
+| Hardware, Pynq-Z2 | 15,494 / 15,494 held-out snapshots matched |
 
-Both stages use the same 100 test vectors, drawn from training files only and
-stratified 50/50 by class. Expected outputs come from the fixed-point Python
-reference in `python/lr_inference.py` rather than from the float model, so the pass
-criterion is exact equality rather than a tolerance.
+Both simulation stages use the same 100 test vectors, drawn from training files only
+and stratified 50/50 by class. The hardware stage uses the entire held-out set.
+Expected outputs in every stage come from the fixed-point Python reference in
+`python/lr_inference.py` rather than from the float model, so the pass criterion is
+exact equality rather than a tolerance.
 
 Exact agreement is achievable here by construction. The host quantizes, so the fabric
 receives integers and performs no rounding at all: 16-bit multiplies accumulated into
 a 40-bit register and compared against zero. Any disagreement between the Python
-reference and the generated RTL would be a bug, not a rounding artifact.
+reference and the hardware would be a bug, not a rounding artifact.
 
-The full report is in `docs/lr_consensus_csynth.rpt`.
+The full synthesis report is in `docs/lr_consensus_csynth.rpt`.
 
-**On interpreting the 460 ns.** That figure is the classifier alone. End-to-end
-latency on hardware will also include the AXI DMA round trip and is expected to land
-in the tens of microseconds. Both numbers are real and they measure different things,
-so this README reports the classifier latency from synthesis and will report the
-measured end-to-end figure separately once the design runs on the board.
+### Running on the board
+
+The design runs on a Pynq-Z2 board with PYNQ 3.1.1. The bitstream comes from
+`vivado/build_bd.tcl`, a single batch run of Vivado 2024.1, which I ran on an AWS EC2
+instance over SSH because Vivado needs around 100 GB and does not fit on my laptop.
+That machine had no GUI, so the whole block design is written out in Tcl rather than
+clicked together in IP Integrator. That constraint ended up being the reason the build
+is reproducible, since deleting the build folder and rerunning the script rebuilds the
+bitstream from scratch with no manual steps.
+
+The block design holds the Zynq processing system, an AXI DMA in simple mode, the
+exported `lr_consensus` IP exactly as it passed co-simulation, and a small cycle
+counter I wrote for measurement (`vivado/src/stream_timer.v`). For each snapshot, the
+ARM core writes the 36 quantized values into memory, the DMA streams them into the
+kernel over AXI4-Stream through the HP0 port, and the one-word result streams back the
+same way. The full design meets timing at 100 MHz with 2.439 ns of slack.
+
+| Measurement | Result |
+| --- | --- |
+| Agreement with the integer reference | 15,494 / 15,494 snapshots, bit for bit |
+| Fabric latency | 44 cycles (440 ns) in 15,324 of 15,494 runs, never above 71 |
+| End-to-end round trip | 1.15 ms median, 1.30 ms p99, 2.13 ms worst |
+| Throughput | 743 snapshots per second through a Python loop, against 120 needed |
+| Timing | 2.439 ns slack at 100 MHz |
+| Full system | 4,621 LUT (8.7%), 6,392 FF (6.0%), 36 DSP (16.4%), 2 BRAM tiles (1.4%) |
+
+**The comparison is against the integer reference, not the float model.** The
+expected bit for every snapshot comes from `python/lr_inference.py`, which performs
+the same integer arithmetic as the fabric, so the bar is exact equality and a single
+mismatch would mean a bug. The answers stored in `holdout_vectors.npz` come from the
+float model instead, and 19 of the 15,494 differ from the fixed-point version
+(0.998774 agreement). That gap is the cost of quantization rather than a hardware
+error, and it is a separate number from the hardware result. In other words, the
+hardware matches the fixed-point model on every snapshot, and the fixed-point model
+matches the float model on 15,475 of them.
+
+**44 cycles, counted in hardware.** Python cannot time 440 ns, since a single function
+call on the ARM core takes about as long. To measure the classifier on the chip
+itself, I wrote a counter that sits on both AXI-Stream links as plain wires, so it adds
+no latency and changes no data. It starts on the clock cycle the first input word is
+accepted, stops on the cycle the result word is accepted, counts both ends, and
+Python reads it through an AXI GPIO after every snapshot. In 15,324 of the 15,494 runs
+(98.9%) it read exactly 44 cycles. Synthesis reports 46, and I hold that the two agree
+rather than conflict: the HLS figure runs from `ap_start` to `ap_done`, which most
+likely includes a cycle of handshake on each side that the counter does not see. The
+other 170 runs took between 46 and 71 cycles. The kernel's arithmetic has a fixed
+latency, so the most likely cause is the DMA waiting on memory through HP0 and
+either not delivering an input word on every clock or not accepting the result right
+away. I have not measured that directly, so it is an inference rather than a result.
+
+**1.15 ms end to end, and why my estimate was wrong.** Before the board ran, this
+README predicted that end-to-end latency would land in the tens of microseconds. The
+measured median is 1.15 ms, more than ten times the top of that range. Almost all of
+it is software: building each DMA transfer from Python, flushing and invalidating the
+ARM cache, and polling the driver until the transfer completes. The fabric's share of
+a 1,150 µs round trip is 440 ns, about 0.04 percent. Even so, the slowest of the
+15,494 round trips, 2.13 ms, still finishes with more than 6 ms to spare inside the
+8.33 ms window between PMU samples, and the median is about seven times faster than
+the window requires. The figure is timed with `time.perf_counter_ns()` from the moment
+the filled buffer is handed to the DMA until the result bit is back in Python.
+
+**Throughput.** Pushing all 15,494 snapshots through one at a time, a Python loop
+reached 743 snapshots per second, about six times the 120 per second a relay needs.
+That rate is set by the loop rather than the hardware, so it is a lower bound.
 
 ## Evaluation protocol
 
@@ -304,6 +367,14 @@ and the worst case with every input saturated works out to about 1.31e9, which n
 close to free in fabric, so I declared 40 and verified roughly 19,800x headroom
 against the observed maximum.
 
+**A cycle counter in the fabric rather than quoting synthesis.** The 46 cycles from
+HLS is an estimate of what the RTL will do, and timing from Python cannot see anything
+that small. I added a pass-through counter to the block design so the latency on the
+board would be a measurement instead of a quote from a report, and it is the reason
+the 44 cycles above can be stated as measured. It sits beside the verified kernel
+rather than inside it, so adding it did not require re-running synthesis or
+co-simulation on the IP itself.
+
 ## Repository layout
 
 ```
@@ -312,6 +383,7 @@ notebooks/
                                     feature importance, leave-one-relay-out
   model_exports.ipynb               feature re-derivation, consensus experiment,
                                     held-out evaluation, weight freeze
+  hardware_replay.ipynb             the board run, with its printed output
 models/
   lr_weights.npz                    frozen coefficients, scaler parameters,
                                     PA:Z cap, feature order, vote threshold
@@ -321,12 +393,20 @@ python/
   lr_inference.py                   integer-only reference implementation
   test_lr.py                        pytest suite for the reference
   make_figures.py                   regenerates figures 8 and 9
+  board_replay.py                   builds the 15,494 test buffers and expected
+                                    bits, then replays them on the board
 hls/
   lr_consensus.cpp                  the kernel: 4 dot products plus an OR gate
   lr_weights.h                      generated from lr_weights.npz, not hand-edited
   lr_tb.cpp                         C testbench, exact-match pass criterion
   test_vectors.txt                  100 training snapshots, 50 per class
   run_hls.tcl                       csim, synthesis, cosim, IP export
+vivado/
+  build_bd.tcl                      block design, synthesis, implementation,
+                                    and bitstream in one batch run
+  src/stream_timer.v                cycle counter on the two AXI-Stream links
+  output/                           design_1.bit and design_1.hwh for PYNQ,
+                                    plus timing and utilization reports
 figures/                            generated plots
 data/
   power_system_combined.csv         not tracked, see Data below
@@ -354,28 +434,41 @@ Run all cells in order. Every random seed is fixed at 42. The notebook asserts t
 expected data shape, block structure, and group separation, so a mismatch fails
 loudly rather than producing quietly wrong numbers.
 
+To rebuild the hardware, run `vitis_hls -f run_hls.tcl` from inside `hls/` to export
+the IP, install the PYNQ-Z2 board files through Vivado's XHub store, and then run
+`vivado -mode batch -source build_bd.tcl` from inside `vivado/`. The script looks for
+the board files where XHub installs them, so if they end up somewhere else, the
+`board.repoPaths` line near the top of the script needs to point there instead.
+
+To replay the holdout on a board running PYNQ 3.1, copy `models/`, `python/`, and
+`vivado/output/` into one folder on the board and run `%run python/board_replay.py`
+from a Jupyter notebook in that folder. It has to run from Jupyter rather than over
+SSH, since loading an overlay needs root. The same script also runs on a regular
+computer, where it skips the hardware half and prints only the reference numbers.
+
 ## Project status
 
-Complete:
+Everything this project set out to build is complete. The model is frozen and
+reproduces the scikit-learn decision function with a maximum error of 0.0 across all
+61,976 held-out relay rows. The consensus rule was selected on training data,
+committed, and then scored once on the holdout. The fixed-point formats were chosen
+from measured ranges, and the integer reference passes a 12-test pytest suite. The HLS
+kernel passed C simulation and C/RTL co-simulation on 100 of 100 vectors before being
+exported as Vivado IP. That IP now runs on a Pynq-Z2 inside a block design built
+entirely from a committed Tcl script, it matches the integer reference on all 15,494
+held-out snapshots, and its latency is measured both in the fabric and end to end.
 
-- Model frozen and verified. The saved weights reproduce the scikit-learn decision
-  function with a maximum error of 0.0 across all 61,976 held-out relay rows.
-- Consensus architecture selected, pre-registered, and validated once on held-out data.
-- Fixed-point formats selected from measured ranges, with the quantization cost of
-  each candidate recorded.
-- Integer-only reference implementation and a 12-test pytest suite.
-- HLS kernel written, with its arithmetic verified against the reference in Python
-  before compilation.
-- Synthesized to the xc7z020 at 100 MHz: 460 ns deterministic latency, 1.7% LUT,
-  16.4% DSP, no BRAM.
-- C simulation and C/RTL co-simulation both passing 100 of 100 vectors.
-- RTL exported as a Vivado IP catalog package.
+## Future work
 
-In progress:
-
-- Vivado block design, bitstream, and deployment to Pynq-Z2.
-- Measured end-to-end latency on hardware.
-- Hardware replay of the held-out set.
+The obvious next steps would each take around a month, so they are listed here rather
+than built. Batching many snapshots into one DMA transfer would spread the software
+overhead across all of them, which is where most of the 1.15 ms goes. Switching the
+kernel to `ap_ctrl_none` would make it free-running and remove the start handshake
+entirely, at the cost of re-verifying an artifact that is currently verified. Moving
+the cap, standardization, and quantization into the fabric would take the ARM core out
+of the data path. Finally, splitting the four classifiers across four boards that
+exchange only their bits would test the deployment this architecture is actually
+designed for.
 
 ## Limitations
 
@@ -389,3 +482,9 @@ inherited by all four relay views, so a remote relay is labeled Attack for a
 disturbance it may barely see. The infinity cap quantile of 0.999 was chosen rather
 than tuned. Results come from a single testbed topology. No hyperparameter tuning was
 performed, deliberately, since tuning under a leaky protocol optimizes for the leak.
+
+The hardware measurements come from one board and one run of the replay. The
+end-to-end figure is driven from Python, which a deployed relay would not use in this
+loop, so it describes this test setup rather than a production relay. All four
+classifiers also share one chip here, so the four-bit network link between relays is
+part of the architecture but not part of what was measured.
